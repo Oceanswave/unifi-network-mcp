@@ -16,16 +16,17 @@ const forward = {
 const mgmt = {
   _id: "s-mgmt", key: "mgmt", site_id: "site1",
   x_ssh_enabled: true, x_ssh_auth_password_enabled: true, x_ssh_bind_wildcard: false,
-  x_ssh_username: FAKE, x_ssh_password: FAKE, x_ssh_md5passwd: FAKE, x_mgmt_key: FAKE,
+  x_ssh_username: FAKE, x_ssh_password: FAKE, x_ssh_md5passwd: FAKE, x_ssh_sha512passwd: FAKE, x_mgmt_key: FAKE,
   x_ssh_keys: [{ name: "laptop", key: FAKE, type: "ssh-ed25519" }, { name: "ci", key: FAKE, type: "ssh-rsa" }],
 };
 const usg = {
   _id: "s-usg", key: "usg", upnp_enabled: true, upnp_nat_pmp_enabled: true, upnp_secure_mode: true,
   upnp_wan_interface: "WAN", radius_secret: FAKE, x_dhcp_relay_secret: FAKE,
 };
+
 const cloud = { _id: "s-cloud", key: "super_cloudaccess", enabled: true, device_id: FAKE, x_private_key: FAKE, x_certificate_pem: FAKE };
 
-const TOOLS = ["unifi_list_port_forwards", "unifi_get_upnp_status", "unifi_get_remote_access_status", "unifi_get_management_access"];
+const TOOLS = ["unifi_list_port_forwards", "unifi_get_upnp_status", "unifi_get_remote_access_status", "unifi_get_device_ssh_settings"];
 
 describe("internet exposure tools", () => {
   function setup({ readOnly = true, viaCloudConnector = false } = {}) {
@@ -67,6 +68,10 @@ describe("internet exposure tools", () => {
       expect(JSON.stringify(result)).not.toContain(FAKE);
     });
 
+    it("leaves the field list to the output schema", () => {
+      expect(setup().configs.get("unifi_list_port_forwards").description).not.toContain("Rows carry only");
+    });
+
     it("drops unlisted fields inside destination_ips too", async () => {
       const { client, handlers } = setup();
       mockFn(client, "getClassic").mockResolvedValue(envelope([{ _id: "f1", destination_ips: [{ destination_ip: "198.51.100.1", interface: "wan2", x_key: FAKE }] }]));
@@ -104,7 +109,7 @@ describe("internet exposure tools", () => {
   });
 
   describe("unifi_get_upnp_status", () => {
-    it("reads the usg section's upnp fields", async () => {
+    it("reads the usg section's upnp fields when there is no upnp section, as on Network 11.0.94", async () => {
       const { client, handlers } = setup();
       settings(client, mgmt, usg);
       const result = await handlers.get("unifi_get_upnp_status")({ siteReference: "default" });
@@ -117,12 +122,25 @@ describe("internet exposure tools", () => {
       expect(JSON.stringify(result)).not.toContain(FAKE);
     });
 
-    it("reports UPnP off", async () => {
+    it.each([[false], [undefined]])("reports UPnP off with NAT-PMP stored as %s", async (stored) => {
+      const { client, handlers } = setup();
+      settings(client, { key: "usg", upnp_enabled: false, upnp_nat_pmp_enabled: stored });
+      const result = await handlers.get("unifi_get_upnp_status")({ siteReference: "default" });
+      expect(result.structuredContent).toMatchObject({ status: "available", upnp_enabled: false, upnp_nat_pmp_enabled: stored ?? null, upnp_secure_mode: null });
+      expect(result.structuredContent.detail).toBe("UPnP is off, so NAT-PMP is not served either.");
+    });
+
+    it("keeps a stored NAT-PMP flag with UPnP off, and says it does nothing", async () => {
       const { client, handlers } = setup();
       settings(client, { key: "usg", upnp_enabled: false, upnp_nat_pmp_enabled: true });
       const result = await handlers.get("unifi_get_upnp_status")({ siteReference: "default" });
-      expect(result.structuredContent).toMatchObject({ status: "available", upnp_enabled: false, upnp_nat_pmp_enabled: true, upnp_secure_mode: null });
-      expect(result.structuredContent.detail).toMatch(/UPnP is off/);
+      expect(result.structuredContent).toMatchObject({ upnp_enabled: false, upnp_nat_pmp_enabled: true });
+      expect(result.structuredContent.detail).toMatch(/NAT-PMP is stored as on.*does nothing while UPnP is off/);
+      expect(result.structuredContent.detail).not.toContain("not served");
+    });
+
+    it("documents upnp_nat_pmp_enabled as the stored setting", () => {
+      expect(setup().configs.get("unifi_get_upnp_status").description).toMatch(/upnp_nat_pmp_enabled is the stored setting/);
     });
 
     it("prefers a dedicated upnp section, with or without the upnp_ prefix", async () => {
@@ -210,11 +228,15 @@ describe("internet exposure tools", () => {
     });
   });
 
-  describe("unifi_get_management_access", () => {
+  describe("unifi_get_device_ssh_settings", () => {
+    it("says in its name and description that it covers device SSH only", () => {
+      expect(setup().configs.get("unifi_get_device_ssh_settings").description).toContain("Console (UniFi OS) SSH is a separate");
+    });
+
     it("reports device SSH and counts its keys without returning credentials", async () => {
       const { client, handlers } = setup();
       settings(client, usg, mgmt);
-      const result = await handlers.get("unifi_get_management_access")({ siteReference: "default" });
+      const result = await handlers.get("unifi_get_device_ssh_settings")({ siteReference: "default" });
       expect(result.structuredContent).toEqual({
         siteReference: "default", status: "available",
         x_ssh_enabled: true, x_ssh_auth_password_enabled: true, x_ssh_bind_wildcard: false, sshKeyCount: 2,
@@ -227,19 +249,19 @@ describe("internet exposure tools", () => {
     it("reports key-only and disabled SSH", async () => {
       const { client, handlers } = setup();
       settings(client, { key: "mgmt", x_ssh_enabled: true, x_ssh_auth_password_enabled: false });
-      const keyOnly = await handlers.get("unifi_get_management_access")({ siteReference: "default" });
+      const keyOnly = await handlers.get("unifi_get_device_ssh_settings")({ siteReference: "default" });
       expect(keyOnly.structuredContent).toMatchObject({ x_ssh_auth_password_enabled: false, sshKeyCount: null });
       expect(keyOnly.structuredContent.detail).toContain("key authentication only");
 
       settings(client, { key: "mgmt", x_ssh_enabled: false });
-      const off = await handlers.get("unifi_get_management_access")({ siteReference: "default" });
+      const off = await handlers.get("unifi_get_device_ssh_settings")({ siteReference: "default" });
       expect(off.structuredContent).toMatchObject({ status: "available", x_ssh_enabled: false, detail: "Device SSH is off." });
     });
 
     it("is unavailable, not off, without a mgmt section", async () => {
       const { client, handlers } = setup();
       settings(client, usg);
-      const result = await handlers.get("unifi_get_management_access")({ siteReference: "default" });
+      const result = await handlers.get("unifi_get_device_ssh_settings")({ siteReference: "default" });
       expect(result.structuredContent).toMatchObject({ status: "unavailable", x_ssh_enabled: null, sshKeyCount: null });
       expect(result.structuredContent.detail).toContain("not a result that SSH is off");
     });
@@ -247,7 +269,7 @@ describe("internet exposure tools", () => {
     it("returns an error when the settings envelope is not ok", async () => {
       const { client, handlers } = setup();
       mockFn(client, "getClassicSettings").mockResolvedValue({ meta: { rc: "error" }, data: [] });
-      expect((await handlers.get("unifi_get_management_access")({ siteReference: "default" })).isError).toBe(true);
+      expect((await handlers.get("unifi_get_device_ssh_settings")({ siteReference: "default" })).isError).toBe(true);
     });
   });
 });

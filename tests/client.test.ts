@@ -23,12 +23,13 @@ function mockResponse(
     ok = true,
     status = 200,
     contentType = "application/json",
-  }: { ok?: boolean; status?: number; contentType?: string } = {}
+    headers = {},
+  }: { ok?: boolean; status?: number; contentType?: string; headers?: Record<string, string> } = {}
 ): Response {
   return {
     ok,
     status,
-    headers: new Headers({ "content-type": contentType }),
+    headers: new Headers({ "content-type": contentType, ...headers }),
     json: () => Promise.resolve(JSON.parse(body)),
     text: () => Promise.resolve(body),
   } as Response;
@@ -265,6 +266,80 @@ describe("NetworkClient", () => {
       );
     });
 
+    it("reports the trace ID of a Site Manager or Cloud Connector error", async () => {
+      fetchMock.mockResolvedValue(mockResponse(JSON.stringify({
+        code: "forbidden", httpStatusCode: 403, message: "no access to console",
+        traceId: "a7dc15e0eb4527142d7823515b15f87d",
+      }), { ok: false, status: 403 }));
+      await expect(client.get("/sites")).rejects.toThrow(
+        /^HTTP 403: no access to console \(forbidden; trace a7dc15e0eb4527142d7823515b15f87d\)$/
+      );
+    });
+
+    it("says when the console rate-limits a request, with its Retry-After delay", async () => {
+      fetchMock.mockResolvedValue(mockResponse("Too Many Requests", { ok: false, status: 429, contentType: "text/plain", headers: { "retry-after": "7" } }));
+      await expect(client.get("/sites")).rejects.toThrow(
+        /^HTTP 429: Too Many Requests\. The console is rate-limiting requests; retry after 7s\.$/
+      );
+    });
+
+    it("reads a Retry-After date as the seconds until then", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(new Date("2026-11-15T12:00:00Z"));
+        fetchMock.mockResolvedValue(mockResponse("", { ok: false, status: 429, headers: { "retry-after": "Sun, 15 Nov 2026 12:00:30 GMT" } }));
+        await expect(client.get("/sites")).rejects.toThrow(/^HTTP 429: The console is rate-limiting requests; retry after 30s\.$/);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("asks the model to wait when a 429 has no usable Retry-After", async () => {
+      // "1.5", "-5" and "2026 x" are not delay-seconds; V8's lenient Date.parse
+      // would read the first two as 2001 dates ("retry after 0s"). An absurd
+      // delay is no guidance either.
+      const unusable = ["soon", "1.5", "-5", "2026 x", "86401", "999999999999999999999", "Sun, 15 Nov 2126 12:00:30 GMT"];
+      for (const headers of [{}, ...unusable.map((value) => ({ "retry-after": value }))] as Record<string, string>[]) {
+        fetchMock.mockResolvedValue(mockResponse("", { ok: false, status: 429, headers }));
+        await expect(client.post("/sites/s1/networks", {})).rejects.toThrow(
+          /^HTTP 429: The console is rate-limiting requests; wait before retrying\.$/
+        );
+      }
+    });
+
+    it("joins a body that ends in punctuation to the hint with one period", async () => {
+      fetchMock.mockResolvedValue(mockResponse(JSON.stringify({ message: "Too many requests." }), { ok: false, status: 429, headers: { "retry-after": "3" } }));
+      await expect(client.get("/sites")).rejects.toThrow(
+        /^HTTP 429: Too many requests\. The console is rate-limiting requests; retry after 3s\.$/
+      );
+    });
+
+    it("reports a write a gateway gave up on as an unknown outcome", async () => {
+      // The Cloud Connector answers 408 after 25s, once it has passed the
+      // request on; a 502 or 504 from a proxy is just as unclear.
+      for (const status of [408, 502, 504]) {
+        fetchMock.mockResolvedValue(mockResponse(JSON.stringify({ code: "timeout", message: "request timed out" }), { ok: false, status }));
+        await expect(client.post("/sites/s1/hotspot/vouchers", {})).rejects.toThrow(
+          new RegExp(`^HTTP ${String(status)}: request timed out \\(timeout\\)\\. The POST may still have been applied; check the resource before retrying\\.$`)
+        );
+      }
+    });
+
+    it("tells a read a gateway gave up on nothing about write outcomes", async () => {
+      fetchMock.mockResolvedValue(mockResponse("Gateway Timeout", { ok: false, status: 504, contentType: "text/plain" }));
+      await expect(client.get("/sites")).rejects.toThrow(/^HTTP 504: Gateway Timeout$/);
+    });
+
+    it("adds no outcome hint to a write the console itself rejected", async () => {
+      fetchMock.mockResolvedValue(mockResponse(JSON.stringify({ message: "Invalid body" }), { ok: false, status: 400 }));
+      await expect(client.put("/sites/s1/networks/n1", {})).rejects.toThrow(/^HTTP 400: Invalid body$/);
+    });
+
+    it("adds no rate-limit hint to other errors", async () => {
+      fetchMock.mockResolvedValue(mockResponse("Service Unavailable", { ok: false, status: 503, headers: { "retry-after": "5" } }));
+      await expect(client.get("/sites")).rejects.toThrow(/^HTTP 503: Service Unavailable$/);
+    });
+
     it("caps a JSON error message", async () => {
       fetchMock.mockResolvedValue(mockResponse(JSON.stringify({ code: "api.err", message: "x".repeat(10_000) }), { ok: false, status: 500 }));
       const err = await client.get("/sites").catch((e: unknown) => e);
@@ -306,6 +381,57 @@ describe("NetworkClient", () => {
       call.abort();
       await expect(pending).rejects.toThrow();
       expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+    });
+  });
+
+  // ── Startup check ─────────────────────────────────────────────────
+
+  describe("checkConnection", () => {
+    it("reads /info and resolves when the console answers", async () => {
+      fetchMock.mockResolvedValue(mockResponse('{"applicationVersion":"11.0.83"}'));
+      await new NetworkClient(makeConfig()).checkConnection();
+      expect(fetchMock).toHaveBeenCalledWith(
+        "https://192.168.1.1/proxy/network/integration/v1/info",
+        expect.objectContaining({ method: "GET" })
+      );
+    });
+
+    it.each([
+      ["an HTML page", "<html>Welcome</html>", "text/html"],
+      ["JSON without applicationVersion", '{"status":"ok"}', "application/json"],
+      ["a non-string applicationVersion", '{"applicationVersion":11}', "application/json"],
+    ])("rejects a 2xx answer that is %s", async (_label, body, contentType) => {
+      fetchMock.mockResolvedValue(mockResponse(body, { contentType }));
+      await expect(new NetworkClient(makeConfig()).checkConnection()).rejects.toThrow(/not with UniFi Network application info/);
+    });
+
+    it("rejects with the HTTP status when the console refuses the key", async () => {
+      fetchMock.mockResolvedValue(mockResponse('{"message":"Unauthorized"}', { ok: false, status: 401 }));
+      await expect(new NetworkClient(makeConfig()).checkConnection()).rejects.toThrow(/HTTP 401: Unauthorized/);
+    });
+
+    it("rejects with the network failure, keeping its cause", async () => {
+      const refused = new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) });
+      fetchMock.mockRejectedValue(refused);
+      await expect(new NetworkClient(makeConfig()).checkConnection()).rejects.toBe(refused);
+    });
+
+    it("gives up after its own shorter timeout", async () => {
+      const timers = new Map<number, AbortController>();
+      vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+        const controller = new AbortController();
+        timers.set(ms, controller);
+        return controller.signal;
+      });
+      fetchMock.mockImplementation((_url: string, options: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          options.signal?.addEventListener("abort", () => { reject(options.signal?.reason as DOMException); });
+        }));
+      const pending = new NetworkClient(makeConfig()).checkConnection();
+      await vi.waitFor(() => { expect(fetchMock).toHaveBeenCalled(); });
+      timers.get(10_000)?.abort(new DOMException("timed out", "TimeoutError"));
+      await expect(pending).rejects.toThrow("the console did not respond within 10s");
+      vi.restoreAllMocks();
     });
   });
 

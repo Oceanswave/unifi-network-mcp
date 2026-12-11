@@ -1,28 +1,20 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { NetworkClient } from "../client.js";
-import { formatSuccess, formatError } from "../utils/responses.js";
+import { formatSuccess, formatError, errorMessage } from "../utils/responses.js";
 import { READ_ONLY } from "../utils/safety.js";
 import { siteReference } from "../utils/params.js";
+import { pick } from "../utils/pick.js";
 import {
   ClassicEnvelope,
   PortForward,
   PortForwardDestination,
-  getManagementAccessOutputSchema,
+  getDeviceSshSettingsOutputSchema,
   getRemoteAccessStatusOutputSchema,
   getUpnpStatusOutputSchema,
   listPortForwardsOutputSchema,
 } from "../utils/output-schemas.js";
 
 type Row = Record<string, unknown>;
-
-/**
- * Copy only the allowlisted fields of a record. Classic records hold
- * credentials under names no redaction list could anticipate, so the output is
- * built up from the schema's keys and nothing is ever passed through.
- */
-function pick(row: Row, fields: readonly string[]): Row {
-  return Object.fromEntries(fields.filter((field) => Object.hasOwn(row, field)).map((field) => [field, row[field]]));
-}
 
 const isRow = (value: unknown): value is Row => typeof value === "object" && value !== null && !Array.isArray(value);
 const flag = (value: unknown) => (typeof value === "boolean" ? value : null);
@@ -37,13 +29,11 @@ async function settingSections(client: NetworkClient, site: string): Promise<Map
   return new Map(data.flatMap((section) => (typeof section.key === "string" ? [[section.key, section] as const] : [])));
 }
 
-const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
-
 const SETTINGS = "from the classic controller API (get/setting)";
 
 export function registerExposureTools(server: McpServer, client: NetworkClient) {
   server.registerTool("unifi_list_port_forwards", {
-    description: `List the site's port forwards from the classic controller API (rest/portforward), whole and unpaged: each one exposes a LAN host to the internet on the WAN interface pfwd_interface. enabled: false rules forward nothing; enabledCount counts the rest. src is the allowed source ("any" for the whole internet) unless src_limiting_enabled restricts it to src_firewall_group_id. fwd and fwd_port are the LAN target. IDs are the classic controller's _id values. Rows carry only ${FORWARD_FIELDS.join(", ")}.`,
+    description: `List the site's port forwards from the classic controller API (rest/portforward), whole and unpaged: each one exposes a LAN host to the internet on the WAN interface pfwd_interface. enabled: false rules forward nothing; enabledCount counts the rest. Unless src_limiting_enabled restricts it to src_firewall_group_id, the forward is open to the whole internet: src is then "any" or absent (Network 11.0.94 omits it). fwd and fwd_port are the LAN target. IDs are the classic controller's _id values.`,
     inputSchema: { siteReference: siteReference() },
     outputSchema: listPortForwardsOutputSchema,
     annotations: READ_ONLY,
@@ -63,7 +53,7 @@ export function registerExposureTools(server: McpServer, client: NetworkClient) 
   });
 
   server.registerTool("unifi_get_upnp_status", {
-    description: `Read whether UPnP and NAT-PMP are on for the site's gateway, ${SETTINGS}: the dedicated upnp section where the controller has one, otherwise the gateway (usg) section's upnp_* fields. With UPnP on, LAN devices open WAN ports themselves, without a port forward. status: unavailable means no UPnP setting was found on this controller version; it does not mean UPnP is off.`,
+    description: `Read whether UPnP and NAT-PMP are on for the site's gateway, ${SETTINGS}: the dedicated upnp section where the controller has one, otherwise the gateway (usg) section's upnp_* fields. With UPnP on, LAN devices open WAN ports themselves, without a port forward. upnp_nat_pmp_enabled is the stored setting, which does nothing while UPnP is off; detail says which applies. status: unavailable means no UPnP setting was found on this controller version; it does not mean UPnP is off.`,
     inputSchema: { siteReference: siteReference() },
     outputSchema: getUpnpStatusOutputSchema,
     annotations: READ_ONLY,
@@ -73,14 +63,17 @@ export function registerExposureTools(server: McpServer, client: NetworkClient) 
       for (const source of ["upnp", "usg"] as const) {
         const section = sections.get(source);
         if (!section) continue;
-        // The upnp section, where there is one, may drop the upnp_ prefix.
+        // Network 11.0.94 (zone-based) has no upnp section: its usg section holds
+        // the upnp_* fields. A upnp section, where there is one, may drop the prefix.
         const field = (name: string) => section[`upnp_${name}`] ?? (source === "upnp" ? section[name] : undefined);
         const enabled = flag(field("enabled"));
         if (enabled === null) continue;
         const natPmp = flag(field("nat_pmp_enabled"));
         const detail = enabled
           ? `UPnP is on: LAN devices can open ports on the WAN without a port forward.${natPmp ? " NAT-PMP is on too." : ""}`
-          : "UPnP is off, so NAT-PMP is not served either.";
+          : natPmp
+            ? "UPnP is off. NAT-PMP is stored as on, but that flag does nothing while UPnP is off; it applies again if UPnP is turned on."
+            : "UPnP is off, so NAT-PMP is not served either.";
         return formatSuccess({
           siteReference, status: "available", source,
           upnp_enabled: enabled,
@@ -111,7 +104,7 @@ export function registerExposureTools(server: McpServer, client: NetworkClient) 
       try {
         networkCloudAccessEnabled = flag((await settingSections(client, siteReference)).get("super_cloudaccess")?.enabled);
       } catch (err) {
-        settingsError = message(err);
+        settingsError = errorMessage(err);
       }
       const result = (remoteAccess: "enabled" | "unavailable", detail: string) =>
         formatSuccess({ siteReference, remoteAccess, connection, networkCloudAccessEnabled, detail }, { structured: true });
@@ -126,17 +119,17 @@ export function registerExposureTools(server: McpServer, client: NetworkClient) 
         try {
           await client.get("/info");
         } catch (err) {
-          return result("unavailable", `The console could not be reached through the Cloud Connector (${message(err)}). It may be offline or have Remote Access off; this read cannot tell which.`);
+          return result("unavailable", `The console could not be reached through the Cloud Connector (${errorMessage(err)}). It may be offline or have Remote Access off; this read cannot tell which.`);
         }
       }
       return result("enabled", "Remote Access is on: this server reached the console through the Site Manager Cloud Connector, which only works while the console is connected to the UniFi cloud. UI accounts with access to this console can manage it from the internet.");
     } catch (err) { return formatError(err); }
   });
 
-  server.registerTool("unifi_get_management_access", {
+  server.registerTool("unifi_get_device_ssh_settings", {
     description: `Read the site's device SSH settings (Device SSH Authentication for adopted UniFi devices) ${SETTINGS} mgmt section: whether SSH is on, whether it accepts passwords, whether it listens on every interface (x_ssh_bind_wildcard), and how many SSH keys are installed. Credentials and keys are never returned. Console (UniFi OS) SSH is a separate UniFi OS setting this API does not expose. Which networks reach the console's web UI and SSH is set by firewall rules and policies, and from the internet by Remote Access and port forwards (unifi_get_remote_access_status, unifi_list_port_forwards). status: unavailable means the controller's settings had no such fields.`,
     inputSchema: { siteReference: siteReference() },
-    outputSchema: getManagementAccessOutputSchema,
+    outputSchema: getDeviceSshSettingsOutputSchema,
     annotations: READ_ONLY,
   }, async ({ siteReference }) => {
     try {

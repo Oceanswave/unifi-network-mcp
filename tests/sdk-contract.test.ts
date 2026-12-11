@@ -8,6 +8,7 @@ import { NetworkClient } from "../src/client.js";
 import { formatDryRun } from "../src/utils/safety.js";
 import { createMockServer, createMockClient, mockFn, answerWanLookups } from "./tools/_helpers.js";
 
+const FAKE = "FAKE-SECRET-DO-NOT-USE";
 const fetchMock = vi.hoisted(() => vi.fn());
 vi.mock("undici", async (importOriginal) => ({ ...await importOriginal<typeof import("undici")>(), fetch: fetchMock }));
 
@@ -141,10 +142,21 @@ describe("output schemas through the SDK", () => {
     expect(result.isError).toBeFalsy();
   });
 
+  it("returns classic networks without the credentials the controller sent", async () => {
+    mockFn(toolClient, "getClassic").mockResolvedValueOnce({
+      meta: { rc: "ok" },
+      data: [{ _id: "c1", name: "Internet 1", purpose: "wan", vlan: null, x_wan_password: FAKE }],
+    });
+    const result = await mcpClient.callTool({ name: "unifi_list_classic_networks", arguments: { siteReference: "default" } });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toEqual({ data: [{ _id: "c1", name: "Internet 1", purpose: "wan", vlan: null }], count: 1, siteReference: "default" });
+    expect(JSON.stringify(result)).not.toContain(FAKE);
+  });
+
   it("returns port forwards without fields the allowlist does not name", async () => {
     mockFn(toolClient, "getClassic").mockResolvedValueOnce({
       meta: { rc: "ok" },
-      data: [{ _id: "f1", name: "Web", enabled: true, dst_port: "443", fwd: "192.0.2.20", fwd_port: "443", x_secret: "FAKE-SECRET-DO-NOT-USE" }],
+      data: [{ _id: "f1", name: "Web", enabled: true, dst_port: "443", fwd: "192.0.2.20", fwd_port: "443", x_secret: FAKE }],
     });
     const result = await mcpClient.callTool({ name: "unifi_list_port_forwards", arguments: { siteReference: "default" } });
     expect(result.isError).toBeFalsy();
@@ -152,12 +164,12 @@ describe("output schemas through the SDK", () => {
       data: [{ _id: "f1", name: "Web", enabled: true, dst_port: "443", fwd: "192.0.2.20", fwd_port: "443" }],
       count: 1, enabledCount: 1, siteReference: "default",
     });
-    expect(JSON.stringify(result)).not.toContain("FAKE-SECRET");
+    expect(JSON.stringify(result)).not.toContain(FAKE);
   });
 
   it("returns the settings-backed exposure results, unavailable ones included", async () => {
     mockFn(toolClient, "getClassicSettings").mockResolvedValue({ meta: { rc: "ok" }, data: [] });
-    for (const name of ["unifi_get_upnp_status", "unifi_get_remote_access_status", "unifi_get_management_access"]) {
+    for (const name of ["unifi_get_upnp_status", "unifi_get_remote_access_status", "unifi_get_device_ssh_settings"]) {
       const result = await mcpClient.callTool({ name, arguments: { siteReference: "default" } });
       expect(result.isError, name).toBeFalsy();
       expect(JSON.stringify(result.structuredContent), name).toContain("unavailable");
