@@ -21,7 +21,7 @@
     "test:package": "pnpm run build && sh scripts/smoke-package.sh"
   },
   "engines": {
-    "node": "^22.23.4 || ^24.22.1"
+    "node": "^22.24.0 || ^24.24.0"
   },
   "packageManager": "pnpm@12.15.0",
   "repository": {
