@@ -97,7 +97,7 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", template: "/api/s/{site}/rest/firewallgroup" }, // unifi_list_firewall_groups
   { method: "GET", template: "/api/s/{site}/rest/firewallrule" }, // unifi_list_legacy_firewall_rules
   { method: "GET", template: "/api/s/{site}/rest/portforward" }, // unifi_list_port_forwards
-  { method: "GET", template: "/api/s/{site}/get/setting" }, // unifi_get_upnp_status, unifi_get_device_ssh_settings
+  { method: "GET", template: "/api/s/{site}/get/setting" }, // unifi_get_upnp_status, unifi_get_remote_access_status, unifi_get_device_ssh_settings
 
   // Networks
   { method: "GET", template: v1("/sites/{id}/networks"), query: PAGE },

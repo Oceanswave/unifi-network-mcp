@@ -263,6 +263,7 @@ The schemas live in `src/utils/output-schemas.ts`. They deliberately use a **loo
 |---|---|
 | `unifi_list_port_forwards` | Port forwards: WAN port, allowed source and LAN target, enabled or not |
 | `unifi_get_upnp_status` | Whether UPnP and NAT-PMP let LAN devices open WAN ports themselves |
+| `unifi_get_remote_access_status` | Whether the console's Remote Access (UniFi cloud connection) is on, or why that cannot be told |
 | `unifi_get_device_ssh_settings` | Device SSH: on or off, password logins, listening on every interface, number of keys |
 
 ### Networks
@@ -393,7 +394,7 @@ Settings sections hold credentials (SSH passwords, management and cloud-access k
 
 A setting this controller version does not have comes back as `status: "unavailable"` with a `detail` saying what was looked for. It never means the feature is off. UPnP is read from a `upnp` settings section where there is one, otherwise from the gateway (`usg`) section's `upnp_*` fields, and `source` says which; Network 11.0.94 has no `upnp` section. `upnp_nat_pmp_enabled` is the stored setting, which does nothing while UPnP is off, and `detail` says so when the two disagree.
 
-Remote Access and console (UniFi OS) SSH are UniFi OS settings outside this API, so `unifi_get_device_ssh_settings` reports device SSH only. Which internal networks can reach the console's web UI is decided by the firewall rules or policies.
+Remote Access and console (UniFi OS) SSH are UniFi OS settings outside this API, so `unifi_get_device_ssh_settings` reports device SSH only. `unifi_get_remote_access_status` can only prove Remote Access is on (a read through the Site Manager Cloud Connector succeeds only while it is); against a local console it reports `remoteAccess: "unavailable"`, which never means off. Which internal networks can reach the console's web UI is decided by the firewall rules or policies.
 
 ## Troubleshooting
 

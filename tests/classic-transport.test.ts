@@ -17,6 +17,13 @@ const socketClosed = (code: string) => Object.assign(new TypeError("fetch failed
 describe("classic controller transport", () => {
   beforeEach(() => { fetchMock.mockReset(); });
 
+
+  it("reports whether requests go through the Cloud Connector", () => {
+    expect(new NetworkClient({ ...config, host: "api.ui.com", consoleId: "ABC123" }).viaCloudConnector).toBe(true);
+    expect(new NetworkClient(config).viaCloudConnector).toBe(false);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    expect(new NetworkClient({ ...config, consoleId: "ABC123" }).viaCloudConnector).toBe(false);
+  });
   it("GETs the collection outside the Integration API, with the API key and no body", async () => {
     fetchMock.mockResolvedValue(response(envelope([{ _id: "c1" }])));
     expect(await new NetworkClient(config).getClassic("default", "firewallrule")).toEqual(envelope([{ _id: "c1" }]));
