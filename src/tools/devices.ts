@@ -11,7 +11,7 @@ import {
   listPendingDevicesOutputSchema,
   writeResult,
 } from "../utils/output-schemas.js";
-import { resourceId } from "../utils/params.js";
+import { macAddress as macAddressParam, normalizeMac, resourceId } from "../utils/params.js";
 // Adopt echoes the adopted device — reuse the device detail schema.
 const adoptDeviceOutputSchema = getDeviceOutputSchema;
 
@@ -58,7 +58,7 @@ export function registerDeviceTools(
   server.registerTool(
     "unifi_get_device",
     {
-      description: "Get full configuration for a device. Returns (in addition to list fields): adoptedAt, provisionedAt, configurationId, uplink.deviceId (absent on the ISP modem), features (object keyed by capability: switching {lags[]} / accessPoint {}), interfaces.ports[] for switches, gateways and modems ({idx, state, connector, maxSpeedMbps, speedMbps (may be omitted on DOWN ports), poe:{standard, type, enabled, state} on PoE ports only}), interfaces.radios[] for APs ({wlanStandard, frequencyGHz, channelWidthMHz, channel}). Some devices (e.g. 5G modems) return empty features/interfaces objects. NOTE: in the LIST endpoint, features/interfaces are capability-tag string arrays instead. Use for: switch port layout/PoE state, AP radio config, uplink topology. For live throughput/CPU/memory, use unifi_get_device_statistics.",
+      description: "Get full configuration for a device. Returns (in addition to list fields): adoptedAt, provisionedAt, configurationId, uplink.deviceId (absent on the ISP modem), features (object keyed by capability: switching {lags[]} / accessPoint {}), interfaces.ports[] for switches, gateways and modems ({idx, state, connector, maxSpeedMbps, speedMbps (may be omitted on DOWN ports), poe:{standard, type, enabled, state} on PoE ports only}), interfaces.radios[] for APs ({wlanStandard, frequencyGHz, txPowerMode (e.g. MEDIUM; 11.1.47 and later), channelWidthMHz, channel}). Some devices (e.g. 5G modems) return empty features/interfaces objects. NOTE: in the LIST endpoint, features/interfaces are capability-tag string arrays instead. Use for: switch port layout/PoE state, AP radio config, uplink topology. For live throughput/CPU/memory, use unifi_get_device_statistics.",
       inputSchema: {
         siteId: resourceId().describe("Site ID"),
         deviceId: resourceId().describe("Device ID"),
@@ -141,7 +141,7 @@ export function registerDeviceTools(
       description: "Adopt a pending device into a site by MAC address. The device must already appear in unifi_list_pending_devices. Idempotency: not safe to retry — re-adopting may error or duplicate.",
       inputSchema: {
         siteId: resourceId().describe("Site ID"),
-        macAddress: z.string().describe("MAC address of the device"),
+        macAddress: macAddressParam().describe("MAC address of the device, as unifi_list_pending_devices returns it"),
         // Required by the API; kept optional here and defaulted to false below
         // so callers need not pass it explicitly.
         ignoreDeviceLimit: z.boolean().optional().describe("Ignore device limit when adopting (required by the API; sent as false when omitted)"),
@@ -152,7 +152,7 @@ export function registerDeviceTools(
     },
     async ({ siteId, macAddress, ignoreDeviceLimit, dryRun }) => {
       const body = {
-        macAddress,
+        macAddress: normalizeMac(macAddress),
         ignoreDeviceLimit: ignoreDeviceLimit ?? false,
       };
 

@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Node from .nvmrc; no dependency cache, since what is built here is
       # what gets published.
-      - uses: pnpm/setup@a0881977cd8ea73b1ed212236c99ca10dcc80cf4 # v3.1.1
+      - uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           install: false
       # A Release can also be published by hand; publish only a bare X.Y.Z
@@ -107,7 +107,7 @@ jobs:
       # setup-node writes the .npmrc that points npm at the registry; `npm
       # publish` authenticates through OIDC trusted publishing (id-token:
       # write), so no token secret is involved. Same Node as build.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ needs.build.outputs.node-version }}
           registry-url: https://registry.npmjs.org

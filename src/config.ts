@@ -44,6 +44,10 @@ const configSchema = z.object({
     .boolean()
     .default(true)
     .describe("When true, only read-only tools are registered"),
+  skipStartupCheck: z
+    .literal(true)
+    .optional()
+    .describe("When true, the server starts without first reading /info to check the console can be used"),
   writeTools: z.string()
     .transform((value, ctx) => {
       const { tools, unknown } = parseWriteTools(value);
@@ -77,13 +81,13 @@ const configSchema = z.object({
     .describe("PEM certificate(s) to trust for the console, e.g. its own self-signed certificate"),
 }).refine((config) => config.verifySsl || config.caCert === undefined, {
   path: ["caCert"],
-  message: "UNIFI_NETWORK_CA_CERT pins a certificate to verify against; it cannot be combined with UNIFI_NETWORK_VERIFY_SSL=false",
+  error: "UNIFI_NETWORK_CA_CERT pins a certificate to verify against; it cannot be combined with UNIFI_NETWORK_VERIFY_SSL=false",
 }).refine((config) => config.verifySsl || !isSiteManagerHost(config.host), {
   // Opting out of verification is for local consoles with self-signed
   // certificates. A Site Manager key reaches every console on the account
   // and crosses the internet, so it never goes out unverified.
   path: ["verifySsl"],
-  message: "TLS verification cannot be disabled for api.ui.com; unset UNIFI_NETWORK_VERIFY_SSL",
+  error: "TLS verification cannot be disabled for api.ui.com; unset UNIFI_NETWORK_VERIFY_SSL",
 });
 
 export type Config = z.infer<typeof configSchema>;
@@ -109,6 +113,8 @@ export function loadConfig(): Config {
       process.env.UNIFI_NETWORK_VERIFY_SSL?.toLowerCase() !== "false",
     readOnly:
       process.env.UNIFI_NETWORK_READ_ONLY?.toLowerCase() !== "false",
+    ...(process.env.UNIFI_NETWORK_STARTUP_CHECK?.toLowerCase() === "false"
+      ? { skipStartupCheck: true } : {}),
     ...(caCert !== undefined ? { caCert } : {}),
     ...(process.env.UNIFI_NETWORK_ALLOW_WAN_EXPOSURE?.toLowerCase() === "true"
       ? { allowWanExposure: true } : {}),

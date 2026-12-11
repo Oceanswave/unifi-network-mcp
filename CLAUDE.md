@@ -7,7 +7,7 @@ MCP server exposing UniFi Network's Integration API as tool calls. Built with th
 ## Local dev setup
 
 - Node version pinned in `.nvmrc`. Use [fnm](https://github.com/Schniz/fnm) — `fnm use` auto-reads `.nvmrc` on `cd`. The published package declares a broader `engines.node` range in `package.json` for consumers; `.nvmrc` only pins *development*.
-- Package manager: pnpm via Corepack. `corepack enable`, then `pnpm install`.
+- Package manager: pnpm, pinned by `packageManager` in `package.json`. Node 25 and later no longer bundle Corepack, so install pnpm standalone (`brew install pnpm` or `npm install -g pnpm`); it switches itself to the pinned version. Then `pnpm install`.
 - Dev install/build use pnpm; **publishing uses `npm publish --provenance`** (hybrid — npm has the most battle-tested OIDC flow).
 
 ### TypeScript 6/7 side-by-side
@@ -63,7 +63,8 @@ src/
     devices.ts        # Device management
     clients.ts        # Client management
     client-history.ts # Retained sessions & offline client history
-    exposure.ts       # Internet exposure: port forwards, UPnP, Remote Access, device SSH (classic API reads)
+    classic.ts        # Classic controller API reads: networks, firewall groups, legacy rules
+    exposure.ts       # Internet exposure: port forwards, UPnP, device SSH (classic API reads)
     networks.ts       # Network configuration
     wifi.ts           # WiFi/SSID configuration
     hotspot.ts        # Hotspot vouchers
@@ -78,15 +79,17 @@ src/
     query.ts          # buildQuery() for pagination/filter params
     safety.ts         # Tool annotations, formatDryRun(), requireConfirmation()
     full-put.ts       # mergeForPut() read-merge-write for full-replacement PUTs
+    list-all.ts       # listAll() — every page of a list, for checks that read a whole collection (WAN exposure, reorders)
     secrets.ts        # redactSecrets() / restoreRedacted() for WiFi passphrases
     params.ts         # resourceId() / siteReference() — allowlisted schemas for values interpolated into paths
+    pick.ts           # pick() — copies a classic record's allowlisted fields; the one place that decides what leaves one
     output-schemas.ts # Zod output schemas for tools' structuredContent
     wan-exposure.ts   # WanExposure — hard refusals for writes that could let traffic in from the WAN
 ```
 
 ## Adding a new tool
 
-1. Add a function `registerXTools(server, client, readOnly = false)` in `src/tools/<domain>.ts`. Domains with **only** read tools (`system`, `sites`, `switching`, `supporting`, `client-history`, `exposure`) omit the `readOnly` param entirely — there is nothing to gate
+1. Add a function `registerXTools(server, client, readOnly = false)` in `src/tools/<domain>.ts`. Domains with **only** read tools (`system`, `sites`, `switching`, `supporting`, `client-history`, `classic`, `exposure`) omit the `readOnly` param entirely — there is nothing to gate
 2. Use `server.registerTool(name, { description, inputSchema, outputSchema, annotations }, handler)`. Titles are derived from the name by `toolTitle()` in `src/tools/index.ts`; add an acronym to `TITLE_WORDS` if it reads wrongly
 3. Set appropriate annotations from `utils/safety.ts`: `READ_ONLY`, `WRITE`, `WRITE_NOT_IDEMPOTENT`, `DESTRUCTIVE`
 4. Add an `outputSchema` from `utils/output-schemas.ts` and return `formatSuccess(data, { structured: true })`. Every read tool has one; write tools get one when the API response returns the affected resource, wrapped in `writeResult()` so the dry-run preview also validates (`tests/sdk-contract.test.ts` enforces this through the real SDK). Follow the loose strategy in that file: non-key fields optional, nested objects `.loose()`. Pass the raw shape; `registerAllTools()` publishes it as a loose object so fields the schema does not list pass SDK client validation
@@ -109,7 +112,7 @@ All tool files follow a consistent pattern:
    - Writes that could let traffic in from the WAN are refused outright through `WanExposure` (`utils/wan-exposure.ts`), before the confirm check and on dry runs too, unless the operator sets `UNIFI_NETWORK_ALLOW_WAN_EXPOSURE=true`
 5. Every tool has MCP annotations from `utils/safety.ts` (`readOnlyHint`, `destructiveHint`, `openWorldHint: false`; write tools also `idempotentHint`)
 6. Beneath the tools, `NetworkClient` passes every request through `guardRequest()` (`src/guard.ts`): an allowlist of the endpoints the tools use, which also refuses writes in read-only mode and writes belonging only to tools `UNIFI_NETWORK_WRITE_TOOLS` does not enable. `registerAllTools()` skips those tools entirely, and records write calls in the optional write log (`src/write-log.ts`)
-7. Controller routes outside the Integration API (client history, classic `/api/s/{site}/...` reads) go through their own `NetworkClient` methods, never `request()`, and take the site's `internalReference`. Classic records can hold credentials under any name, so classic tools return only the fields their output schema lists (`pick()` in `src/tools/exposure.ts`); never pass a record through or rely on `redactSecrets()` for them
+7. Controller routes outside the Integration API (client history, classic `/api/s/{site}/...` reads) go through their own `NetworkClient` methods, never `request()`, and take the site's `internalReference`. Classic records can hold credentials under any name, so classic tools return only the fields their output schema lists (`pick()` in `src/utils/pick.ts`); never pass a record through or rely on `redactSecrets()` for them
 
 ## Testing patterns
 
@@ -129,7 +132,7 @@ Cross-cutting suites check every tool at once: `tests/tools/safety-compliance.te
 
 ## API version bumps
 
-Aligned with UniFi Network API **11.0.83**. Tool descriptions and `src/utils/output-schemas.ts` are verified against that version; a few notes still cite an older version where that endpoint has not been re-verified live since.
+Aligned with UniFi Network API **11.1.47**. Tool descriptions and `src/utils/output-schemas.ts` are verified against that version; a few notes still cite an older version where that endpoint has not been re-verified live since.
 
 For updating tools to match a new UniFi Network API version, follow the skill at `~/.claude/skills/unifi-api-update/SKILL.md`.
 

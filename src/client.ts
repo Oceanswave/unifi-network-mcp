@@ -11,6 +11,9 @@ import { noteRefusal, noteWriteRequest, noteWriteStatus } from "./write-log.js";
 // before the MCP host gives up on it.
 const REQUEST_TIMEOUT_MS = 30_000;
 const CONTROLLER_TIMEOUT_MS = 25_000;
+// Short enough that a console that never answers fails startup well inside
+// the time an MCP host waits for a server to come up.
+const STARTUP_TIMEOUT_MS = 10_000;
 
 // What undici reports when the console closed the connection under a
 // request, typically a kept-alive socket it had already timed out.
@@ -22,15 +25,35 @@ function socketClosed(err: unknown): boolean {
 }
 
 /**
+ * Send a read, and once more if the console closed the connection under it. A
+ * connection the console closed while it sat idle fails the next request on
+ * it; nothing reached the console, and a read changes nothing anyway, so it
+ * goes out again on a fresh connection.
+ */
+function retryClosedSocket<T>(send: () => Promise<T>): Promise<T> {
+  return send().catch((err: unknown) => {
+    if (socketClosed(err)) return send();
+    throw err;
+  });
+}
+
+function unknownOutcome(method: string): string {
+  return `The ${method} may still have been applied; check the resource before retrying.`;
+}
+
+// Statuses a gateway sends when it gave up waiting on the console, possibly
+// after passing the request on: the Cloud Connector answers 408 after 25s
+// (sooner than REQUEST_TIMEOUT_MS fires), and a proxy 502 or 504 is as unclear.
+const GATEWAY_GAVE_UP: readonly number[] = [408, 502, 504];
+
+/**
  * A request that failed in flight, worded so the model knows whether retrying
  * is safe: a timed-out or cut-off write may already have been applied, and
  * repeating a create would duplicate it. The timeout also covers reading the
  * body, so this applies to the whole exchange, not only to fetch().
  */
 function inFlightError(read: boolean, method: string, timeoutMs: number, err: unknown): unknown {
-  const hint = read
-    ? "Retry when the console responds."
-    : `The ${method} may still have been applied; check the resource before retrying.`;
+  const hint = read ? "Retry when the console responds." : unknownOutcome(method);
   if (err instanceof DOMException && err.name === "TimeoutError") {
     return new Error(`UniFi controller did not respond within ${timeoutMs / 1000}s. ${hint}`, { cause: err });
   }
@@ -54,8 +77,9 @@ const ERROR_BODY_LIMIT = 500;
 
 /**
  * The useful part of an error body for the model: the API's documented
- * message, code and request ID, or a capped excerpt of anything else (a proxy
- * or UniFi OS HTML error page would otherwise land in the context whole).
+ * message, code and request ID (traceId in Site Manager and Cloud Connector
+ * errors), or a capped excerpt of anything else (a proxy or UniFi OS HTML
+ * error page would otherwise land in the context whole).
  */
 function describeErrorBody(text: string): string {
   try {
@@ -64,6 +88,7 @@ function describeErrorBody(text: string): string {
       const details = [
         "code" in body && typeof body.code === "string" ? body.code : undefined,
         "requestId" in body && typeof body.requestId === "string" ? `request ${body.requestId}` : undefined,
+        "traceId" in body && typeof body.traceId === "string" ? `trace ${body.traceId}` : undefined,
       ].filter((detail) => detail !== undefined);
       const message = capped(body.message);
       return details.length > 0 ? `${message} (${details.join("; ")})` : message;
@@ -72,6 +97,35 @@ function describeErrorBody(text: string): string {
     // Not JSON: fall through to the excerpt.
   }
   return capped(text);
+}
+
+/**
+ * What the model should do about a 429, or undefined for any other status.
+ * Neither the Integration API docs nor a burst against a UDM (11.1.47) showed
+ * a rate limit, so nothing retries here: the model is told how long to wait
+ * and decides for itself.
+ */
+function rateLimitHint(response: Response): string | undefined {
+  if (response.status !== 429) return undefined;
+  const wait = retryAfterSeconds(response.headers.get("retry-after"));
+  return `The console is rate-limiting requests; ${wait === undefined ? "wait before retrying" : `retry after ${String(wait)}s`}.`;
+}
+
+// A longer wait than this is no guidance for a model in a conversation.
+const MAX_RETRY_AFTER_SECONDS = 86_400;
+// RFC 9110 IMF-fixdate. Date.parse alone is too lenient: V8 reads "1.5" as a
+// date in 2001, which would come out as "retry after 0s".
+const HTTP_DATE = /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+
+/** Retry-After as whole seconds from now (delay-seconds or an HTTP date), or undefined if unusable. */
+function retryAfterSeconds(value: string | null): number | undefined {
+  const trimmed = value?.trim() ?? "";
+  const seconds = /^\d+$/.test(trimmed)
+    ? Number(trimmed)
+    : HTTP_DATE.test(trimmed)
+      ? Math.max(0, Math.ceil((Date.parse(trimmed) - Date.now()) / 1000))
+      : undefined;
+  return seconds !== undefined && seconds <= MAX_RETRY_AFTER_SECONDS ? seconds : undefined;
 }
 
 function capped(text: string): string {
@@ -86,8 +140,59 @@ function requestSignal(timeoutMs: number): AbortSignal {
 }
 
 /** The classic controller REST collections the classic read tools list. */
-export const CLASSIC_COLLECTIONS = ["portforward"] as const;
+export const CLASSIC_COLLECTIONS = ["networkconf", "firewallgroup", "firewallrule", "portforward"] as const;
 export type ClassicCollection = (typeof CLASSIC_COLLECTIONS)[number];
+
+const CONTROLLER_BODY_LIMIT = 10_000_000;
+// A Site Manager error is a few hundred bytes; anything larger is not one.
+const ERROR_BODY_READ_LIMIT = 16_384;
+
+/**
+ * A body read to the end as UTF-8, or undefined once it passes limit bytes
+ * (the rest is cancelled, freeing the socket). A null body reads as "".
+ */
+async function readCapped(body: Response["body"], limit: number): Promise<string | undefined> {
+  if (body === null) return "";
+  // undici types the body as an untyped stream; a fetch body is always bytes.
+  const reader = (body as ReadableStream<Uint8Array>).getReader();
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.length;
+      if (bytes > limit) {
+        await reader.cancel();
+        return undefined;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/**
+ * The traceId of a Site Manager-shaped error body ({ code, httpStatusCode,
+ * message, traceId }), as the Cloud Connector sends for a refused classic or
+ * history read. Nothing else in the body is taken: a controller's own error
+ * body can echo classic records, which hold credentials under any name.
+ */
+function siteManagerTrace(text: string | undefined): string | undefined {
+  if (text === undefined) return undefined;
+  try {
+    const body: unknown = JSON.parse(text);
+    if (body && typeof body === "object" && "httpStatusCode" in body && typeof body.httpStatusCode === "number" &&
+        "traceId" in body && typeof body.traceId === "string" && /^[A-Za-z0-9-]{1,128}$/.test(body.traceId)) {
+      return body.traceId;
+    }
+  } catch {
+    // Not JSON: no trace ID.
+  }
+  return undefined;
+}
 
 /** How errors from one family of controller routes outside the Integration API are worded. */
 interface ControllerRead {
@@ -116,12 +221,6 @@ export class NetworkClient {
   private networkUrl: string;
   private dispatcher: Dispatcher;
   private policy: GuardPolicy;
-  /**
-   * Whether requests reach the console through the Site Manager Cloud
-   * Connector. The connector only works while the console's Remote Access is
-   * on, so a successful request over it is evidence of that setting.
-   */
-  readonly viaCloudConnector: boolean;
 
   constructor(config: Config) {
     // Cloud Connector only exists behind api.ui.com. A console ID set against a
@@ -133,7 +232,6 @@ export class NetworkClient {
         `Ignoring UNIFI_NETWORK_CONSOLE_ID: Cloud Connector requires host api.ui.com, but host is ${config.host}.`
       );
     }
-    this.viaCloudConnector = useConnector;
     const consolePath = useConnector ? `/v1/connector/consoles/${config.consoleId}` : "";
     this.networkUrl = `https://${config.host}${consolePath}/proxy/network`;
     this.headers = {
@@ -161,15 +259,7 @@ export class NetworkClient {
     const send = () => this.send(method, url, body).catch((err: unknown) => {
       throw inFlightError(method === "GET", method, REQUEST_TIMEOUT_MS, err);
     });
-    // A connection the console closed while it sat idle fails the next request
-    // on it. Nothing reached the console, and a read changes nothing anyway, so
-    // a read goes out once more on a fresh connection.
-    return method === "GET"
-      ? send().catch((err: unknown) => {
-        if (socketClosed(err)) return send();
-        throw err;
-      })
-      : send();
+    return method === "GET" ? retryClosedSocket(send) : send();
   }
 
   private async send(method: string, url: string, body?: unknown): Promise<unknown> {
@@ -189,7 +279,12 @@ export class NetworkClient {
 
     if (method !== "GET") noteWriteStatus(response.status);
     if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${describeErrorBody(await response.text())}`);
+      const body = describeErrorBody(await response.text());
+      const hint = rateLimitHint(response) ??
+        (method !== "GET" && GATEWAY_GAVE_UP.includes(response.status) ? unknownOutcome(method) : undefined);
+      // One period between the body and the hint, whatever the body ends with.
+      const detail = hint === undefined ? body : [body.replace(/[.!?\s]+$/, ""), hint].filter((part) => part).join(". ");
+      throw new Error(`HTTP ${String(response.status)}: ${detail}`);
     }
 
     const contentType = response.headers.get("content-type") ?? "";
@@ -212,6 +307,30 @@ export class NetworkClient {
 
   async get(path: string): Promise<unknown> {
     return this.request("GET", path);
+  }
+
+  /**
+   * Read /info once, so a console that cannot be reached, fails TLS
+   * verification or rejects the key stops the server at startup, where the
+   * MCP host reports it, instead of the server looking connected and every
+   * tool call failing.
+   */
+  async checkConnection(): Promise<void> {
+    const timeout = AbortSignal.timeout(STARTUP_TIMEOUT_MS);
+    let info: unknown;
+    try {
+      info = await withCallSignal(timeout, () => this.get("/info"));
+    } catch (err) {
+      if (timeout.aborted) {
+        throw new Error(`the console did not respond within ${STARTUP_TIMEOUT_MS / 1000}s`, { cause: err });
+      }
+      throw err;
+    }
+    // Any 2xx passes send(), so a proxy or another web server at the host
+    // would otherwise pass too, and every tool call would then fail.
+    if (!info || typeof info !== "object" || !("applicationVersion" in info) || typeof info.applicationVersion !== "string") {
+      throw new Error("the host answered, but not with UniFi Network application info; check UNIFI_NETWORK_HOST names the console");
+    }
   }
 
   async post(path: string, body?: unknown): Promise<unknown> {
@@ -290,9 +409,9 @@ export class NetworkClient {
   /** The classic controller API, outside /integration/v1. Only GETs of the collections the guard allows. */
   private async classicRequest(path: string): Promise<unknown> {
     this.guard("GET", path);
-    return this.readController(CLASSIC, "GET", path).catch((err: unknown) => {
+    return retryClosedSocket(() => this.readController(CLASSIC, "GET", path).catch((err: unknown) => {
       throw inFlightError(true, "GET", CONTROLLER_TIMEOUT_MS, err);
-    });
+    }));
   }
 
   private async readController(kind: ControllerRead, method: string, path: string, body?: unknown): Promise<unknown> {
@@ -303,10 +422,17 @@ export class NetworkClient {
     };
     const response = await fetch(`${this.networkUrl}${path}`, options);
     if (!response.ok) {
-      // Drain before throwing: an unread body pins the socket until GC, so a
-      // run of failures (say, a mis-scoped API key) would leak connections.
-      await response.body?.cancel();
-      throw new Error(`${kind.name} returned HTTP ${response.status}; verify API-key access and controller support. ${kind.notEmpty}`);
+      // Read (or drain) before throwing: an unread body pins the socket until
+      // GC, so a run of failures (say, a mis-scoped API key) would leak connections.
+      let trace: string | undefined;
+      if (response.headers.get("content-type")?.includes("application/json")) {
+        trace = siteManagerTrace(await readCapped(response.body, ERROR_BODY_READ_LIMIT));
+      } else {
+        await response.body?.cancel();
+      }
+      const hint = rateLimitHint(response);
+      const advice = hint === undefined ? "; verify API-key access and controller support." : `. ${hint}`;
+      throw new Error(`${kind.name} returned HTTP ${String(response.status)}${trace === undefined ? "" : ` (trace ${trace})`}${advice} ${kind.notEmpty}`);
     }
     if (!response.headers.get("content-type")?.includes("application/json")) {
       await response.body?.cancel();
@@ -314,25 +440,8 @@ export class NetworkClient {
     }
     // Bound the body before parsing: controller session records can be large.
     if (response.body === null) throw new Error(`${kind.name} returned no response body`);
-    // undici types the body as an untyped stream; a fetch body is always bytes.
-    const reader = (response.body as ReadableStream<Uint8Array>).getReader();
-    const chunks: Uint8Array[] = [];
-    let bytes = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        bytes += value.length;
-        if (bytes > 10000000) {
-          await reader.cancel();
-          throw new Error(`${kind.name} exceeds 10 MB; ${kind.tooLarge}`);
-        }
-        chunks.push(value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    const text = Buffer.concat(chunks).toString("utf8");
+    const text = await readCapped(response.body, CONTROLLER_BODY_LIMIT);
+    if (text === undefined) throw new Error(`${kind.name} exceeds 10 MB; ${kind.tooLarge}`);
     if (text.trim() === "") {
       // A bare JSON.parse would surface "Unexpected end of JSON input", which
       // reads as a broken tool rather than an unusable controller response.
@@ -343,7 +452,7 @@ export class NetworkClient {
       result = JSON.parse(text);
     } catch {
       // The parser's message quotes the body around the fault, and classic
-      // settings bodies hold credentials: never pass it on.
+      // records hold credentials: never pass it on.
       throw new Error(`${kind.name} returned malformed JSON; verify controller support. ${kind.notEmpty}`);
     }
     if (result && typeof result === "object" && "meta" in result) {
